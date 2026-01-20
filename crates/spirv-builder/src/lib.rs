@@ -473,6 +473,12 @@ pub struct SpirvBuilder {
     #[cfg_attr(feature = "clap", clap(flatten))]
     #[serde(flatten)]
     pub optimizer: OptimizerOptions,
+
+    /// The `--message-format` argument to pass to cargo. Defaults to `json-render-diagnostics`.
+    /// Set to `json` for Rust Analyzer integration, which will output all JSON messages
+    /// to stdout for tools to parse.
+    #[cfg_attr(feature = "clap", clap(long))]
+    pub message_format: Option<String>,
 }
 
 #[cfg(feature = "clap")]
@@ -510,6 +516,7 @@ impl Default for SpirvBuilder {
             validator: ValidatorOptions::default(),
             optimizer: OptimizerOptions::default(),
             shader_crate_features: ShaderCrateFeatures::default(),
+            message_format: None,
         }
     }
 }
@@ -672,6 +679,14 @@ impl SpirvBuilder {
     #[must_use]
     pub fn target_dir_path(mut self, name: impl Into<PathBuf>) -> Self {
         self.target_dir_path = Some(name.into());
+        self
+    }
+
+    /// Set the `--message-format` argument to pass to cargo.
+    /// Defaults to `json-render-diagnostics`. Set to `json` for Rust Analyzer integration.
+    #[must_use]
+    pub fn message_format(mut self, format: impl Into<String>) -> Self {
+        self.message_format = Some(format.into());
         self
     }
 
@@ -966,10 +981,14 @@ fn invoke_rustc(builder: &SpirvBuilder) -> Result<PathBuf, SpirvBuilderError> {
     let cargo_cmd = builder.cargo_cmd.as_ref().map_or("rustc", |s| s.as_str());
     let cargo_cmd_like_rustc = builder.cargo_cmd_like_rustc.unwrap_or(cargo_cmd == "rustc");
     let profile = if builder.release { "release" } else { "dev" };
+    let message_format = builder
+        .message_format
+        .as_deref()
+        .unwrap_or("json-render-diagnostics");
     cargo.args([
         cargo_cmd,
         "--lib",
-        "--message-format=json-render-diagnostics",
+        &format!("--message-format={message_format}"),
         "-Zbuild-std=core",
         "-Zbuild-std-features=compiler-builtins-mem",
         "--profile",
@@ -1029,9 +1048,14 @@ fn invoke_rustc(builder: &SpirvBuilder) -> Result<PathBuf, SpirvBuilderError> {
     // we do that even in case of an error, to let through any useful messages
     // that ended up on stdout instead of stderr.
     let stdout = String::from_utf8(build.stdout).unwrap();
+    // When message_format is "json", pass through all JSON for tools like Rust Analyzer
+    let pass_through_all = message_format == "json";
     if build.status.success() {
-        get_sole_artifact(&stdout).ok_or(SpirvBuilderError::NoArtifactProduced { stdout })
+        get_sole_artifact(&stdout, pass_through_all)
+            .ok_or(SpirvBuilderError::NoArtifactProduced { stdout })
     } else {
+        // Still need to print output even on failure
+        get_sole_artifact(&stdout, pass_through_all);
         Err(SpirvBuilderError::BuildFailed)
     }
 }
@@ -1044,24 +1068,36 @@ struct RustcOutput {
 
 const ARTIFACT_SUFFIX: &str = ".spv.json";
 
-fn get_sole_artifact(out: &str) -> Option<PathBuf> {
+/// Extract the sole artifact from cargo's JSON output.
+///
+/// When `pass_through_all` is true (i.e., `--message-format=json`), all JSON lines
+/// are printed to stdout for tools like Rust Analyzer to parse. Otherwise, only
+/// non-JSON lines are passed through.
+fn get_sole_artifact(out: &str, pass_through_all: bool) -> Option<PathBuf> {
     let mut last_compiler_artifact = None;
     for line in out.lines() {
-        let Ok(msg) = serde_json::from_str::<RustcOutput>(line) else {
-            // Pass through invalid lines
+        // When pass_through_all is true, print all lines for tools like Rust Analyzer
+        if pass_through_all {
             println!("{line}");
+        }
+
+        let Ok(msg) = serde_json::from_str::<RustcOutput>(line) else {
+            // Pass through invalid lines (when not already passed through above)
+            if !pass_through_all {
+                println!("{line}");
+            }
             continue;
         };
         if msg.reason == "compiler-artifact" {
             last_compiler_artifact = Some(msg);
         }
     }
-    let last_compiler_artifact =
-        last_compiler_artifact.expect("Did not find output file in rustc output");
+
+    // When pass_through_all is true, we might not have an artifact (e.g., check/clippy)
+    let last_compiler_artifact = last_compiler_artifact?;
 
     let mut filenames = last_compiler_artifact
-        .filenames
-        .unwrap()
+        .filenames?
         .into_iter()
         .filter(|v| v.ends_with(ARTIFACT_SUFFIX));
     let filename = filenames.next()?;
