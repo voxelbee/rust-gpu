@@ -9,7 +9,7 @@ use crate::builder_spirv::{SpirvFunctionCursor, SpirvValue, SpirvValueExt};
 use crate::spirv_type::SpirvType;
 use rspirv::dr::Operand;
 use rspirv::spirv::{
-    Capability, Decoration, Dim, ExecutionModel, FunctionControl, StorageClass, Word,
+    BuiltIn, Capability, Decoration, Dim, ExecutionModel, FunctionControl, StorageClass, Word,
 };
 use rustc_abi::FieldsShape;
 use rustc_codegen_ssa::traits::{BaseTypeCodegenMethods, BuilderMethods, MiscCodegenMethods as _};
@@ -722,8 +722,9 @@ impl<'tcx> CodegenCx<'tcx> {
             Ok(StorageClass::Input | StorageClass::Output | StorageClass::UniformConstant)
         );
         let mut assign_location = |var_id: Result<Word, &str>, explicit: Option<u32>| {
+            let storage_class = storage_class.unwrap();
             let location = decoration_locations
-                .entry(storage_class.unwrap())
+                .entry(storage_class)
                 .or_insert_with(|| 0);
             if let Some(explicit) = explicit {
                 *location = explicit;
@@ -733,7 +734,46 @@ impl<'tcx> CodegenCx<'tcx> {
                 Decoration::Location,
                 std::iter::once(Operand::LiteralBit32(*location)),
             );
-            let spirv_type = self.lookup_type(value_spirv_type);
+            let mut spirv_type = self.lookup_type(value_spirv_type);
+
+            // These shader types and storage classes skip the outer array or pointer of the declaration when computing
+            // the location layout, see bug at https://github.com/Rust-GPU/rust-gpu/issues/500.
+            //
+            // The match statment follows the rules at:
+            // https://registry.khronos.org/vulkan/specs/latest/html/vkspec.html#interfaces-iointerfaces-matching
+            #[allow(clippy::match_same_arms)]
+            let can_skip_outer_array =
+                match (execution_model, storage_class, attrs.per_primitive_ext) {
+                    // > if the input is declared in a tessellation control or geometry shader...
+                    (
+                        ExecutionModel::TessellationControl | ExecutionModel::Geometry,
+                        StorageClass::Input,
+                        _,
+                    ) => true,
+                    // > if the maintenance4 feature is enabled, they are declared as OpTypeVector variables, and the
+                    // > output has a Component Count value higher than that of the input but the same Component Type
+                    // Irrelevant: This allows a vertex shader to output a Vec4 and a fragment shader to accept a vector
+                    // type with fewer components, like Vec3, Vec2 (or f32?). Which has no influence on locations.
+                    // > if the output is declared in a mesh shader...
+                    (ExecutionModel::MeshEXT | ExecutionModel::MeshNV, StorageClass::Output, _) => {
+                        true
+                    }
+                    // > if the input is decorated with PerVertexKHR, and is declared in a fragment shader...
+                    (ExecutionModel::Fragment, StorageClass::Input, Some(_)) => true,
+                    // > if in any other case...
+                    (_, _, _) => false,
+                };
+            if can_skip_outer_array {
+                spirv_type = match spirv_type {
+                    SpirvType::Array { element, .. }
+                    | SpirvType::RuntimeArray { element, .. }
+                    | SpirvType::Pointer {
+                        pointee: element, ..
+                    } => self.lookup_type(element),
+                    e => e,
+                };
+            }
+
             if let Some(location_size) = spirv_type.location_size(self) {
                 *location += location_size;
             } else {
@@ -916,6 +956,11 @@ impl<'tcx> CodegenCx<'tcx> {
             );
         }
 
+        // Check builtin-specific type requirements.
+        if let Some(builtin) = attrs.builtin {
+            self.check_builtin_type(hir_param.ty_span, value_layout.ty, builtin);
+        }
+
         if let Ok(storage_class) = storage_class {
             self.check_for_bad_types(
                 execution_model,
@@ -1081,6 +1126,17 @@ impl<'tcx> CodegenCx<'tcx> {
                 }
                 _ => (),
             }
+        }
+    }
+
+    /// Check that builtin variables have the correct type.
+    fn check_builtin_type(&self, span: Span, rust_ty: Ty<'tcx>, builtin: Spanned<BuiltIn>) {
+        // LocalInvocationIndex must be a u32.
+        if builtin.value == BuiltIn::LocalInvocationIndex && rust_ty != self.tcx.types.u32 {
+            self.tcx.dcx().span_err(
+                span,
+                format!("`#[spirv(local_invocation_index)]` must be a `u32`, not `{rust_ty}`"),
+            );
         }
     }
 }
