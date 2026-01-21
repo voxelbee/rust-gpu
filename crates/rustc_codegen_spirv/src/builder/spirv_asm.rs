@@ -9,7 +9,7 @@ use crate::spirv_type::SpirvType;
 use rspirv::dr;
 use rspirv::grammar::{LogicalOperand, OperandKind, OperandQuantifier, reflect};
 use rspirv::spirv::{
-    CooperativeMatrixOperands, FPFastMathMode, FragmentShadingRate, FunctionControl,
+    Capability, CooperativeMatrixOperands, FPFastMathMode, FragmentShadingRate, FunctionControl,
     GroupOperation, ImageOperands, KernelProfilingInfo, LoopControl, MemoryAccess, MemorySemantics,
     Op, RayFlags, SelectionControl, StorageClass, Word,
 };
@@ -396,7 +396,18 @@ impl<'cx, 'tcx> Builder<'cx, 'tcx> {
             .def(self.span(), self),
             Op::TypePointer => {
                 let storage_class = inst.operands[0].unwrap_storage_class();
-                if storage_class != StorageClass::Generic {
+                // PhysicalStorageBuffer requires special handling - emit directly without
+                // going through SpirvType since it doesn't track storage class
+                if storage_class == StorageClass::PhysicalStorageBuffer {
+                    if !self.cx.builder.has_capability(Capability::PhysicalStorageBufferAddresses) {
+                        self.struct_err("PhysicalStorageBuffer storage class requires PhysicalStorageBufferAddresses capability")
+                            .emit();
+                    }
+                    // Emit the type pointer instruction directly
+                    let pointee = inst.operands[1].unwrap_id_ref();
+                    let id = self.emit_global().type_pointer(None, storage_class, pointee);
+                    id
+                } else if storage_class != StorageClass::Generic {
                     self.struct_err("TypePointer in asm! requires `Generic` storage class")
                         .with_note(format!(
                             "`{storage_class:?}` storage class was specified"
@@ -405,11 +416,16 @@ impl<'cx, 'tcx> Builder<'cx, 'tcx> {
                             "the storage class will be inferred automatically (e.g. to `{storage_class:?}`)"
                         ))
                         .emit();
+                    SpirvType::Pointer {
+                        pointee: inst.operands[1].unwrap_id_ref(),
+                    }
+                    .def(self.span(), self)
+                } else {
+                    SpirvType::Pointer {
+                        pointee: inst.operands[1].unwrap_id_ref(),
+                    }
+                    .def(self.span(), self)
                 }
-                SpirvType::Pointer {
-                    pointee: inst.operands[1].unwrap_id_ref(),
-                }
-                .def(self.span(), self)
             }
             Op::TypeImage => SpirvType::Image {
                 sampled_type: inst.operands[0].unwrap_id_ref(),
